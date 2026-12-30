@@ -17,6 +17,29 @@ import type { ExtractionState, ExtractionRun } from './memoryService.js';
 import { coreEvents } from '../utils/events.js';
 import { Storage } from '../config/storage.js';
 
+const fsHooks = vi.hoisted(() => ({
+  afterRead: undefined as
+    | ((file: string, content: unknown) => Promise<void>)
+    | undefined,
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  const readFile = (async (...args: Parameters<typeof actual.readFile>) => {
+    const content = await actual.readFile(...args);
+    const hook = fsHooks.afterRead;
+    if (hook) {
+      await hook(String(args[0]), content);
+    }
+    return content;
+  }) as typeof actual.readFile;
+  return {
+    ...actual,
+    readFile,
+    default: { ...actual, readFile },
+  };
+});
+
 // Mock external modules used by startMemoryService
 vi.mock('../agents/local-executor.js', () => ({
   LocalAgentExecutor: {
@@ -230,6 +253,64 @@ describe('memoryService', () => {
       const newLockAge = Date.now() - new Date(content.startedAt).getTime();
       expect(newLockAge).toBeLessThan(5000);
     });
+    it('preserves a newer lock when concurrent sessions reclaim a stale lock', async () => {
+      const { tryAcquireLock, releaseLock } = await import(
+        './memoryService.js'
+      );
+      const lockPath = path.join(tmpDir, '.extraction.lock');
+      await fs.writeFile(
+        lockPath,
+        JSON.stringify({
+          pid: 2147483646,
+          startedAt: new Date().toISOString(),
+        }),
+      );
+
+      let resume!: () => void;
+      const resumed = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      let observed!: () => void;
+      const firstRead = new Promise<void>((resolve) => {
+        observed = resolve;
+      });
+      fsHooks.afterRead = async (file) => {
+        if (file === lockPath) {
+          fsHooks.afterRead = undefined;
+          observed();
+          await resumed;
+        }
+      };
+
+      const delayed = tryAcquireLock(lockPath);
+      await firstRead;
+      expect(await tryAcquireLock(lockPath)).toBe(true);
+      const owner = await fs.readFile(lockPath, 'utf-8');
+      resume();
+
+      expect(await delayed).toBe(false);
+      expect(await fs.readFile(lockPath, 'utf-8')).toBe(owner);
+      expect(await fs.readdir(tmpDir)).toEqual(['.extraction.lock']);
+      await releaseLock(lockPath);
+      expect(await fs.readdir(tmpDir)).toEqual([]);
+    });
+
+    it('publishes a complete lock file without exposing an empty lock', async () => {
+      const { tryAcquireLock, releaseLock } = await import(
+        './memoryService.js'
+      );
+      const lockPath = path.join(tmpDir, '.extraction.lock');
+      const results = await Promise.all([
+        tryAcquireLock(lockPath),
+        tryAcquireLock(lockPath),
+      ]);
+
+      expect(results.filter(Boolean)).toHaveLength(1);
+      const content = JSON.parse(await fs.readFile(lockPath, 'utf-8'));
+      expect(content.pid).toBe(process.pid);
+      expect(await fs.readdir(tmpDir)).toEqual(['.extraction.lock']);
+      await releaseLock(lockPath);
+    });
   });
 
   describe('isLockStale', () => {
@@ -300,6 +381,22 @@ describe('memoryService', () => {
       const lockPath = path.join(tmpDir, 'nonexistent.lock');
 
       await expect(releaseLock(lockPath)).resolves.not.toThrow();
+    });
+    it('does not remove a lock that another session has replaced', async () => {
+      const { tryAcquireLock, releaseLock } = await import(
+        './memoryService.js'
+      );
+      const lockPath = path.join(tmpDir, '.extraction.lock');
+      expect(await tryAcquireLock(lockPath)).toBe(true);
+
+      const replacement = JSON.stringify({
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+      });
+      await fs.writeFile(lockPath, replacement);
+      await releaseLock(lockPath);
+
+      expect(await fs.readFile(lockPath, 'utf-8')).toBe(replacement);
     });
   });
 

@@ -6,8 +6,8 @@
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { constants as fsConstants, type Dirent } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { type Dirent } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import * as Diff from 'diff';
 import type { Config } from '../config/config.js';
 import {
@@ -64,6 +64,8 @@ const MAX_NEW_SESSION_BATCH_SIZE = 10;
 interface LockInfo {
   pid: number;
   startedAt: string;
+  /** Unique per acquisition, so a released lock is never confused with a newer one. */
+  token?: string;
 }
 
 interface SessionVersion {
@@ -414,7 +416,124 @@ function isSupportedSessionFile(fileName: string): boolean {
 }
 
 /**
- * Attempts to acquire an exclusive lock file using O_CREAT | O_EXCL.
+ * Lock files this process currently holds, mapping the lock path to the exact
+ * content written when the lock was acquired. Used so that releasing a lock
+ * never removes a lock that another session has since taken over.
+ */
+const heldLocks = new Map<string, string>();
+
+async function readLockContent(lockPath: string): Promise<string | null> {
+  try {
+    return await fs.readFile(lockPath, 'utf-8');
+  } catch (error: unknown) {
+    if (isNodeError(error) && error.code === 'ENOENT') {
+      return null;
+    }
+    throw error;
+  }
+}
+
+async function unlinkIfPresent(filePath: string): Promise<void> {
+  try {
+    await fs.unlink(filePath);
+  } catch (error: unknown) {
+    if (!(isNodeError(error) && error.code === 'ENOENT')) {
+      throw error;
+    }
+  }
+}
+
+/**
+ * Creates the lock file atomically with its content already written.
+ *
+ * The content is written to a temporary file first and then published with
+ * link(), which fails with EEXIST if the lock already exists. Unlike an
+ * O_EXCL open followed by a write, this never exposes an empty lock file
+ * that another session could mistake for a stale lock.
+ *
+ * Returns true if the lock was created, false if it already exists.
+ */
+async function createLockFile(
+  lockPath: string,
+  content: string,
+): Promise<boolean> {
+  const tmpPath = `${lockPath}.${process.pid}.${randomUUID()}.tmp`;
+  await fs.writeFile(tmpPath, content, { flag: 'wx' });
+  try {
+    await fs.link(tmpPath, lockPath);
+    return true;
+  } catch (error: unknown) {
+    if (isNodeError(error) && error.code === 'EEXIST') {
+      return false;
+    }
+    throw error;
+  } finally {
+    await unlinkIfPresent(tmpPath);
+  }
+}
+
+/**
+ * Removes a lock only if it still has the expected content.
+ *
+ * Releasing a lock and recovering a stale lock both require a claim specific
+ * to that lock's content. The content is checked again while holding the
+ * claim, so recovering a stale lock cannot remove a newer session's lock.
+ */
+async function removeLockIfUnchanged(
+  filePath: string,
+  expected: string,
+  depth = 0,
+): Promise<boolean> {
+  const digest = createHash('sha256').update(expected).digest('hex');
+  const claimPath = filePath + '.' + digest.slice(0, 32) + '.claim';
+  const claimInfo: LockInfo = {
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    token: randomUUID(),
+  };
+  const claimContent = JSON.stringify(claimInfo);
+
+  if (!(await createLockFile(claimPath, claimContent))) {
+    const existing = await readLockContent(claimPath);
+    // Recover the claim if its owner died during the short critical section.
+    if (existing !== null && depth < 8 && isClaimOwnerDead(existing)) {
+      await removeLockIfUnchanged(claimPath, existing, depth + 1);
+      return removeLockIfUnchanged(filePath, expected, depth + 1);
+    }
+    return false;
+  }
+
+  try {
+    if ((await readLockContent(filePath)) !== expected) {
+      return false;
+    }
+    await unlinkIfPresent(filePath);
+    return true;
+  } finally {
+    await unlinkIfPresent(claimPath);
+  }
+}
+
+function isClaimOwnerDead(content: string): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return true;
+  }
+  if (!isLockInfo(parsed)) {
+    return true;
+  }
+  try {
+    process.kill(parsed.pid, 0);
+    return false;
+  } catch (error: unknown) {
+    return isNodeError(error) && error.code === 'ESRCH';
+  }
+}
+
+/**
+ * Attempts to acquire an exclusive lock file.
  * Returns true if the lock was acquired, false if another instance owns it.
  */
 export async function tryAcquireLock(
@@ -424,80 +543,80 @@ export async function tryAcquireLock(
   const lockInfo: LockInfo = {
     pid: process.pid,
     startedAt: new Date().toISOString(),
+    token: randomUUID(),
   };
+  const content = JSON.stringify(lockInfo);
 
-  try {
-    // Atomic create-if-not-exists
-    const fd = await fs.open(
-      lockPath,
-      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
-    );
-    try {
-      await fd.writeFile(JSON.stringify(lockInfo));
-    } finally {
-      await fd.close();
-    }
+  if (await createLockFile(lockPath, content)) {
+    heldLocks.set(lockPath, content);
     return true;
-  } catch (error: unknown) {
-    if (isNodeError(error) && error.code === 'EEXIST') {
-      // Lock exists — check if it's stale
-      if (retries > 0 && (await isLockStale(lockPath))) {
-        debugLogger.debug('[MemoryService] Cleaning up stale lock file');
-        await releaseLock(lockPath);
-        return tryAcquireLock(lockPath, retries - 1);
-      }
-      debugLogger.debug(
-        '[MemoryService] Lock held by another instance, skipping',
-      );
-      return false;
-    }
-    throw error;
   }
+
+  // Lock exists. Remove it only if it is stale, then try once more.
+  const observed = await readLockContent(lockPath);
+  if (
+    retries > 0 &&
+    (observed === null || (await isLockContentStale(observed)))
+  ) {
+    if (observed !== null) {
+      debugLogger.debug('[MemoryService] Cleaning up stale lock file');
+      await removeLockIfUnchanged(lockPath, observed);
+    }
+    return tryAcquireLock(lockPath, retries - 1);
+  }
+  debugLogger.debug('[MemoryService] Lock held by another instance, skipping');
+  return false;
 }
 
 /**
  * Checks if a lock file is stale (owner PID is dead or lock is too old).
  */
 export async function isLockStale(lockPath: string): Promise<boolean> {
+  const content = await readLockContent(lockPath);
+  if (content === null) {
+    return true; // Can't read lock — treat as stale
+  }
+  return isLockContentStale(content);
+}
+
+async function isLockContentStale(content: string): Promise<boolean> {
+  let parsed: unknown;
   try {
-    const content = await fs.readFile(lockPath, 'utf-8');
-    const parsed: unknown = JSON.parse(content);
-    if (!isLockInfo(parsed)) {
-      return true; // Invalid lock data — treat as stale
-    }
-    const lockInfo = parsed;
-
-    // Check if PID is still alive
-    try {
-      process.kill(lockInfo.pid, 0);
-    } catch {
-      // PID is dead — lock is stale
-      return true;
-    }
-
-    // Check if lock is too old
-    const lockAge = Date.now() - new Date(lockInfo.startedAt).getTime();
-    if (lockAge > LOCK_STALE_MS) {
-      return true;
-    }
-
-    return false;
+    parsed = JSON.parse(content);
   } catch {
-    // Can't read lock — treat as stale
+    return true; // Invalid lock data — treat as stale
+  }
+  if (!isLockInfo(parsed)) {
+    return true; // Invalid lock data — treat as stale
+  }
+
+  // Check if PID is still alive
+  try {
+    process.kill(parsed.pid, 0);
+  } catch {
+    // PID is dead — lock is stale
     return true;
   }
+
+  // Check if lock is too old
+  const lockAge = Date.now() - new Date(parsed.startedAt).getTime();
+  return lockAge > LOCK_STALE_MS;
 }
 
 /**
- * Releases the lock file.
+ * Releases the lock file, but only if it is still the lock this process
+ * acquired. If another session has since replaced it, it is left alone.
  */
 export async function releaseLock(lockPath: string): Promise<void> {
+  const owned = heldLocks.get(lockPath);
+  heldLocks.delete(lockPath);
   try {
-    await fs.unlink(lockPath);
-  } catch (error: unknown) {
-    if (isNodeError(error) && error.code === 'ENOENT') {
-      return; // Already removed
+    if (owned !== undefined) {
+      await removeLockIfUnchanged(lockPath, owned);
+    } else {
+      await unlinkIfPresent(lockPath);
     }
+  } catch (error: unknown) {
     debugLogger.warn(
       `[MemoryService] Failed to release lock: ${error instanceof Error ? error.message : String(error)}`,
     );
